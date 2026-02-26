@@ -30,9 +30,66 @@ container_short_id() {
     fi
 }
 
+# Helper function to get container interface name from CNI_ARGS or CNI_IFNAME
+get_container_ifname() {
+    local custom_ifname=""
+
+    # Prefer explicit overrides via CNI_ARGS.
+    # Common keys we accept:
+    # - IF=<name>
+    # - IFNAME=<name>
+    # - INTERFACE_NAME=<name> (some tooling uses this style)
+    if [ -n "${CNI_ARGS:-}" ]; then
+        local pair
+        local key
+        local val
+        local key_upper
+
+        IFS=';' read -r -a _cni_args_pairs <<< "$CNI_ARGS"
+        for pair in "${_cni_args_pairs[@]}"; do
+            [ -z "$pair" ] && continue
+            key=${pair%%=*}
+            val=${pair#*=}
+
+            # Skip non key=value fragments
+            [ "$key" = "$pair" ] && continue
+
+            # Trim spaces
+            key=${key//[[:space:]]/}
+            val=${val//[[:space:]]/}
+
+            key_upper=$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')
+            case "$key_upper" in
+                IF|IFNAME|INTERFACE_NAME|INTERFACENAME)
+                    if [ -n "$val" ]; then
+                        custom_ifname="$val"
+                        break
+                    fi
+                    ;;
+            esac
+        done
+    fi
+
+    if [ -n "$custom_ifname" ]; then
+        printf '%s\n' "$custom_ifname"
+        return 0
+    fi
+
+    printf '%s\n' "$CNI_IFNAME"
+}
+
 # Capture stdin for JSON parsing. The container runtime streams the
 # network configuration to the plugin through stdin.
 STDIN=$(cat /dev/stdin)
+
+# Optional debug logging: set "logFile" in the CNI config to capture what the runtime passes.
+LOG_FILE=$(echo "$STDIN" | jq -r '.logFile // empty')
+log_debug() {
+    [ -z "$LOG_FILE" ] && return 0
+    local ts
+    ts=$(date -Iseconds 2>/dev/null || date)
+    printf '%s %s\n' "$ts" "$*" >>"$LOG_FILE" 2>/dev/null || true
+}
 
 # Parse network configuration using jq
 CNI_VERSION=$(echo "$STDIN" | jq -r '.cniVersion')
@@ -73,8 +130,20 @@ if [ "$CNI_COMMAND" = "ADD" ]; then
     # container1/container3 -> "containe".
     SHORT_ID=$(container_short_id "${CNI_CONTAINERID}:${CNI_IFNAME}")
     HOST_IFNAME="veth${SHORT_ID}"
-    CONT_IFNAME="$CNI_IFNAME"
+
+    # Get the actual container interface name (may be overridden via CNI_ARGS IF=/IFNAME=)
+    CONT_IFNAME=$(get_container_ifname)
     CONT_TMP_IFNAME="cni${SHORT_ID}"
+
+    # NOTE: Dirty hack. Since interface_name propagation is not supported by nerdctl, if CNI_IFNAME is "eth0" (the default)
+    # we replace "eth" with "ovs". This resolves the name issue in our deployment.
+    # So if CONT_IFNAME is ethX, we change it to ovsX. This is only needed for nerdctl which doesn't support CNI_ARGS overrides.
+    if [[ "$CONT_IFNAME" == eth* ]]; then
+        CONT_IFNAME="ovs${CONT_IFNAME:3}"
+    fi
+
+    log_debug "ADD env: CNI_CONTAINERID=${CNI_CONTAINERID} CNI_NETNS=${CNI_NETNS} CNI_IFNAME=${CNI_IFNAME} CNI_ARGS=${CNI_ARGS:-}"
+    log_debug "ADD selected: CONT_IFNAME=${CONT_IFNAME} HOST_IFNAME=${HOST_IFNAME} CONT_TMP_IFNAME=${CONT_TMP_IFNAME}"
 
     # 3. Best-effort cleanup of stale links from previous failed runs
     # (prevents "RTNETLINK answers: File exists" when retrying).
@@ -108,16 +177,48 @@ if [ "$CNI_COMMAND" = "ADD" ]; then
     nsenter --net="$CNI_NETNS" ip link set "$CONT_IFNAME" up
     nsenter --net="$CNI_NETNS" ip link set lo up
 
-    # 7. Delegate IP Address Management (IPAM) to the host-local plugin
-    # We pipe the exact same stdin payload to the host-local binary.
-    # The env vars (CNI_COMMAND, etc.) are automatically inherited by the subprocess
-    IPAM_RESULT=$(echo "$STDIN" | /opt/cni/bin/host-local)
+    # 7. IP Address Management: Check for static IP in CNI_ARGS, otherwise delegate to IPAM
+    # CNI_ARGS format: "IgnoreUnknown=1;K8S_POD_NAMESPACE=default;IP=10.50.0.100"
+    STATIC_IP=""
+    if [ -n "${CNI_ARGS:-}" ]; then
+        # Extract IP=x.x.x.x from CNI_ARGS
+        STATIC_IP=$(echo "$CNI_ARGS" | grep -oP 'IP=\K[0-9.]+' || echo "")
+    fi
 
-    # 8. Extract the allocated IP and Gateway from the IPAM JSON result
-    ALLOCATED_IP=$(echo "$IPAM_RESULT" | jq -r '.ips[0].address')
-    GATEWAY=$(echo "$IPAM_RESULT" | jq -r '.ips[0].gateway')
+    if [ -n "$STATIC_IP" ]; then
+        # Static IP assignment requested
+        # Extract subnet and gateway from the network config
+        SUBNET=$(echo "$STDIN" | jq -r '.ipam.subnet // empty')
+        GATEWAY=$(echo "$STDIN" | jq -r '.ipam.gateway // empty')
 
-    # 7a. Configure the gateway IP on the bridge if not already assigned
+        if [ -z "$SUBNET" ]; then
+            cni_error 7 "Static IP requires subnet in ipam config" "Cannot assign static IP $STATIC_IP without subnet configuration"
+        fi
+
+        # Extract subnet prefix length
+        PREFIX=$(echo "$SUBNET" | cut -d'/' -f2)
+
+        # Build the full CIDR for the container
+        ALLOCATED_IP="${STATIC_IP}/${PREFIX}"
+
+        # If no gateway specified in config, derive from subnet (typically .1)
+        if [ -z "$GATEWAY" ]; then
+            # Extract network part and append .1 (simple heuristic)
+            NETWORK_PREFIX=$(echo "$SUBNET" | cut -d'/' -f1 | cut -d'.' -f1-3)
+            GATEWAY="${NETWORK_PREFIX}.1"
+        fi
+    else
+        # Dynamic IP allocation via IPAM plugin
+        # We pipe the exact same stdin payload to the host-local binary.
+        # The env vars (CNI_COMMAND, etc.) are automatically inherited by the subprocess
+        IPAM_RESULT=$(echo "$STDIN" | /opt/cni/bin/host-local)
+
+        # Extract the allocated IP and Gateway from the IPAM JSON result
+        ALLOCATED_IP=$(echo "$IPAM_RESULT" | jq -r '.ips[0].address')
+        GATEWAY=$(echo "$IPAM_RESULT" | jq -r '.ips[0].gateway')
+    fi
+
+    # 8. Configure the gateway IP on the bridge if not already assigned
     # Extract the subnet from the allocated IP to assign to the bridge
     GATEWAY_CIDR="${GATEWAY}/$(echo "$ALLOCATED_IP" | cut -d'/' -f2)"
 
@@ -137,7 +238,17 @@ if [ "$CNI_COMMAND" = "ADD" ]; then
     HOST_MAC=$(ip link show "$HOST_IFNAME" | grep -oP 'link/ether \K[^ ]+')
     OVS_MAC=$(ip link show "$OVS_BRIDGE" | grep -oP 'link/ether \K[^ ]+')
 
-        # 11. Return the expected JSON result to the container runtime
+    # 11. Construct the result JSON with routes and DNS
+    # If we used static IP, provide default route; otherwise use IPAM result
+    if [ -n "$STATIC_IP" ]; then
+        ROUTES='[{"dst": "0.0.0.0/0"}]'
+        DNS='{}'
+    else
+        ROUTES=$(echo "$IPAM_RESULT" | jq -c '.routes // [{"dst": "0.0.0.0/0"}]')
+        DNS=$(echo "$IPAM_RESULT" | jq -c '.dns // {}')
+    fi
+
+    # 12. Return the expected JSON result to the container runtime
     # The CNI specification mandates that successful ADD operations return a structured payload
     # We must construct a proper result with the interfaces array
     cat <<EOF
@@ -165,8 +276,8 @@ if [ "$CNI_COMMAND" = "ADD" ]; then
       "interface": 2
     }
   ],
-  "routes": $(echo "$IPAM_RESULT" | jq -c '.routes // [{"dst": "0.0.0.0/0"}]'),
-  "dns": $(echo "$IPAM_RESULT" | jq -c '.dns // {}')
+  "routes": ${ROUTES},
+  "dns": ${DNS}
 }
 EOF
     exit 0
@@ -180,9 +291,23 @@ if [ "$CNI_COMMAND" = "DEL" ]; then
   SHORT_ID=$(container_short_id "${CNI_CONTAINERID}:${CNI_IFNAME}")
     HOST_IFNAME="veth${SHORT_ID}"
 
-    # 1. Release the IP address by calling the IPAM plugin
-    # Because CNI_COMMAND=DEL is set in the environment, host-local knows to release the IP
-    echo "$STDIN" | /opt/cni/bin/host-local || true
+    # Get the actual container interface name (may be overridden via CNI_ARGS IF=/IFNAME=)
+    CONT_IFNAME=$(get_container_ifname)
+
+    log_debug "DEL env: CNI_CONTAINERID=${CNI_CONTAINERID} CNI_NETNS=${CNI_NETNS:-} CNI_IFNAME=${CNI_IFNAME} CNI_ARGS=${CNI_ARGS:-}"
+    log_debug "DEL selected: CONT_IFNAME=${CONT_IFNAME} HOST_IFNAME=${HOST_IFNAME}"
+
+    # 1. Release the IP address by calling the IPAM plugin (only if not using static IP)
+    # Check if CNI_ARGS contains a static IP
+    STATIC_IP=""
+    if [ -n "${CNI_ARGS:-}" ]; then
+        STATIC_IP=$(echo "$CNI_ARGS" | grep -oP 'IP=\K[0-9.]+' || echo "")
+    fi
+
+    # Only call host-local for DEL if we didn't use a static IP
+    if [ -z "$STATIC_IP" ]; then
+        echo "$STDIN" | /opt/cni/bin/host-local || true
+    fi
 
     # 2. Remove the port from the OVS bridge
     # The --if-exists flag prevents the script from crashing if the port was already removed
@@ -192,7 +317,7 @@ if [ "$CNI_COMMAND" = "DEL" ]; then
     # CNI_NETNS is optional for DEL operations per the spec
     # Deleting one end of a veth pair automatically destroys the host end
     if [ -n "${CNI_NETNS:-}" ] && [ -e "$CNI_NETNS" ]; then
-        nsenter --net="$CNI_NETNS" ip link del "$CNI_IFNAME" 2>/dev/null || true
+        nsenter --net="$CNI_NETNS" ip link del "$CONT_IFNAME" 2>/dev/null || true
     else
         # If namespace doesn't exist, try to delete from host side
         ip link del "$HOST_IFNAME" || true

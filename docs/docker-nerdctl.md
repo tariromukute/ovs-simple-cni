@@ -11,29 +11,9 @@ This tutorial shows how to use this CNI plugin with `nerdctl` (rootful), and how
 
 ### Install nerdctl
 
-Download the latest release from https://github.com/containerd/nerdctl/releases
+Download the **nerdctl-full** bundle from https://github.com/containerd/nerdctl/releases
 
-**Option 1: Minimal (nerdctl binary only)**
-
-Use this if you already have `containerd`, `runc`, and CNI plugins installed (e.g., from your distro's package manager).
-
-⚠️ **Without CNI plugins, this OVS plugin won't work** (it depends on `/opt/cni/bin/host-local`).
-
-```bash
-# Download nerdctl (replace VERSION with the latest, e.g., 2.2.1)
-VERSION="2.2.1"
-wget https://github.com/containerd/nerdctl/releases/download/v${VERSION}/nerdctl-${VERSION}-linux-amd64.tar.gz
-
-# Extract to /usr/local/bin
-sudo tar Cxzvvf /usr/local/bin nerdctl-${VERSION}-linux-amd64.tar.gz
-
-# Verify installation
-nerdctl --version
-```
-
-**Option 2: Full bundle (includes containerd, runc, CNI plugins, BuildKit, and more)** ⭐ **Recommended**
-
-Complete container runtime with everything you need:
+The full bundle includes everything you need:
 - Container runtime (containerd + runc)
 - **CNI plugins** (required for this OVS plugin)
 - **BuildKit** (enables `nerdctl build`)
@@ -63,21 +43,6 @@ On Ubuntu/Debian:
 sudo apt-get update
 sudo apt-get install -y openvswitch-switch iproute2 jq
 ```
-
-**If using nerdctl minimal**, you also need CNI plugins:
-
-```bash
-# Install CNI plugins (includes host-local IPAM)
-CNI_VERSION="1.9.0"
-sudo mkdir -p /opt/cni/bin
-curl -L "https://github.com/containernetworking/plugins/releases/download/v${CNI_VERSION}/cni-plugins-linux-amd64-v${CNI_VERSION}.tgz" | sudo tar -C /opt/cni/bin -xz
-```
-
-**Note:** The full bundle already includes CNI plugins, so skip this step if you used Option 2.
-
-**Summary:**
-- **Minimal**: Just the `nerdctl` CLI tool (you can't run containers, build images, or use networking without installing containerd, runc, CNI plugins separately)
-- **Full**: Complete stack including containerd, runc, CNI plugins, BuildKit (for image builds), rootless mode support, lazy pulling, and more
 
 ## Install the plugin + config
 
@@ -160,6 +125,8 @@ sudo nerdctl rm -f c1 c2
 
 ## Using the included compose example (`nerdctl compose`)
 
+### Basic Example
+
 The compose file [examples/docker-compose.yml](../examples/docker-compose.yml) is set up to attach services to an **external** network named `ovs-network`. The `external: true` means compose expects the network to already exist (which it does, via the CNI config file installed by `make install`).
 
 1) Make sure the CNI network config exists (installed earlier by `make install`):
@@ -200,6 +167,44 @@ sudo nerdctl exec -it "$WEB_ID" sh
 sudo nerdctl compose -f examples/docker-compose.yml down
 ```
 
+### Static IP Assignment Example
+
+The plugin supports static IP assignment. Use the example [examples/docker-compose-static-ip.yml](../examples/docker-compose-static-ip.yml):
+
+```bash
+# Bring up the stack with static IPs
+sudo nerdctl compose -f examples/docker-compose-static-ip.yml up -d
+
+# Verify the assigned IPs
+sudo nerdctl exec examples-web-1 ip addr show
+sudo nerdctl exec examples-database-1 ip addr show
+sudo nerdctl exec examples-app-1 ip addr show
+
+# Test connectivity between containers using static IPs
+sudo nerdctl exec examples-app-1 ping -c 3 10.50.0.100  # web
+sudo nerdctl exec examples-app-1 ping -c 3 10.50.0.200  # database
+
+# Clean up
+sudo nerdctl compose -f examples/docker-compose-static-ip.yml down
+```
+
+**Static IP with `nerdctl run`:**
+
+For manual container creation with a static IP:
+
+```bash
+sudo nerdctl run -d --name static-test \
+  --net ovs-network \
+  --ip 10.50.0.123 \
+  alpine:3.19 sleep 3600
+
+# Verify the IP
+sudo nerdctl exec static-test ip addr show eth0
+
+# Cleanup
+sudo nerdctl rm -f static-test
+```
+
 ## Troubleshooting
 
 - If you see `RTNETLINK answers: File exists` on `ADD`:
@@ -209,4 +214,8 @@ sudo nerdctl compose -f examples/docker-compose.yml down
     ip link | grep -E 'veth|cni'
     sudo ovs-vsctl show
     ```
+- **Static IP conflicts**: If you specify a static IP that's already allocated by the IPAM plugin, networking may fail. Check allocated IPs:
+  ```bash
+  sudo cat /var/lib/cni/networks/ovs-network/* 2>/dev/null || echo "No IPAM allocations"
+  ```
 - For outbound internet from containers, you still need routing/NAT on the host (see [docs/getting-started.md](getting-started.md)).

@@ -96,7 +96,7 @@ Connect the namespace to the bridge and allocate an IP address:
 ```bash
 cat <<EOF | sudo CNI_COMMAND=ADD CNI_CONTAINERID=test-container-001 CNI_NETNS=/var/run/netns/test-ns CNI_IFNAME=eth0 CNI_PATH=/opt/cni/bin /opt/cni/bin/ovs-simple-cni
 {
-    "cniVersion": "1.1.0",
+    "cniVersion": "1.0.0",
     "name": "ovs-network",
     "type": "ovs-simple-cni",
     "bridge": "ovs-br0",
@@ -165,6 +165,114 @@ sudo ip netns exec test-ns ping -c 3 10.50.0.1
 sudo ip netns exec test-ns ping -c 3 8.8.8.8
 ```
 
+### 4a. Static IP Assignment (Optional)
+
+You can assign a specific IP address instead of using dynamic IPAM by setting the `CNI_ARGS` environment variable with `IP=<address>`:
+
+```bash
+# Create a second namespace for static IP testing
+sudo ip netns add test-static
+
+# Run ADD with a static IP
+cat <<EOF | sudo CNI_COMMAND=ADD CNI_CONTAINERID=test-static-001 CNI_NETNS=/var/run/netns/test-static CNI_IFNAME=eth0 CNI_ARGS="IP=10.50.1.100" CNI_PATH=/opt/cni/bin /opt/cni/bin/ovs-simple-cni
+{
+    "cniVersion": "1.0.0",
+    "name": "ovs-network",
+    "type": "ovs-simple-cni",
+    "bridge": "ovs-br0",
+    "ipam": {
+        "type": "host-local",
+        "subnet": "10.50.0.0/16",
+        "gateway": "10.50.0.1",
+        "routes": [
+            { "dst": "0.0.0.0/0" }
+        ]
+    }
+}
+EOF
+
+# Verify the static IP
+sudo ip netns exec test-static ip addr show eth0
+# Should show: inet 10.50.1.100/16
+
+# Test connectivity
+sudo ip netns exec test-static ping -c 3 10.50.0.1
+
+# Clean up when done
+cat <<EOF | sudo CNI_COMMAND=DEL CNI_CONTAINERID=test-static-001 CNI_NETNS=/var/run/netns/test-static CNI_IFNAME=eth0 CNI_ARGS="IP=10.50.1.100" CNI_PATH=/opt/cni/bin /opt/cni/bin/ovs-simple-cni
+{
+    "cniVersion": "1.0.0",
+    "name": "ovs-network",
+    "type": "ovs-simple-cni",
+    "bridge": "ovs-br0",
+    "ipam": {
+        "type": "host-local",
+        "subnet": "10.50.0.0/16",
+        "gateway": "10.50.0.1",
+        "routes": [
+            { "dst": "0.0.0.0/0" }
+        ]
+    }
+}
+EOF
+sudo ip netns del test-static
+```
+
+### 4b. Custom Interface Name (Optional)
+
+You can specify a custom interface name inside the container using `CNI_ARGS` with `IF=<name>` or `IFNAME=<name>`:
+
+```bash
+# Create a namespace with a custom interface name
+sudo ip netns add test-custom
+
+# Run ADD with a custom interface name
+cat <<EOF | sudo CNI_COMMAND=ADD CNI_CONTAINERID=test-custom-001 CNI_NETNS=/var/run/netns/test-custom CNI_IFNAME=eth0 CNI_ARGS="IF=mynet0;IP=10.50.2.50" CNI_PATH=/opt/cni/bin /opt/cni/bin/ovs-simple-cni
+{
+    "cniVersion": "1.0.0",
+    "name": "ovs-network",
+    "type": "ovs-simple-cni",
+    "bridge": "ovs-br0",
+    "ipam": {
+        "type": "host-local",
+        "subnet": "10.50.0.0/16",
+        "gateway": "10.50.0.1",
+        "routes": [
+            { "dst": "0.0.0.0/0" }
+        ]
+    }
+}
+EOF
+
+# Verify the custom interface name
+sudo ip netns exec test-custom ip addr show mynet0
+# Should show: mynet0 interface instead of eth0
+
+# Clean up
+cat <<EOF | sudo CNI_COMMAND=DEL CNI_CONTAINERID=test-custom-001 CNI_NETNS=/var/run/netns/test-custom CNI_IFNAME=eth0 CNI_ARGS="IF=mynet0;IP=10.50.2.50" CNI_PATH=/opt/cni/bin /opt/cni/bin/ovs-simple-cni
+{
+    "cniVersion": "1.0.0",
+    "name": "ovs-network",
+    "type": "ovs-simple-cni",
+    "bridge": "ovs-br0",
+    "ipam": {
+        "type": "host-local",
+        "subnet": "10.50.0.0/16",
+        "gateway": "10.50.0.1",
+        "routes": [
+            { "dst": "0.0.0.0/0" }
+        ]
+    }
+}
+EOF
+sudo ip netns del test-custom
+```
+
+**Note:**
+- When using static IPs, ensure the IP is within the configured subnet and doesn't conflict with IPs allocated by the IPAM plugin.
+- Custom interface names support alphanumeric characters, hyphens, and underscores.
+- You can combine multiple CNI_ARGS parameters using semicolons: `CNI_ARGS="IF=mynet0;IP=10.50.0.123"`
+
 ### 5. Run CHECK Command (Optional)
 
 Verify the network configuration is still valid:
@@ -172,7 +280,7 @@ Verify the network configuration is still valid:
 ```bash
 cat <<EOF | sudo CNI_COMMAND=CHECK CNI_CONTAINERID=test-container-001 CNI_NETNS=/var/run/netns/test-ns CNI_IFNAME=eth0 CNI_PATH=/opt/cni/bin /opt/cni/bin/ovs-simple-cni
 {
-    "cniVersion": "1.1.0",
+    "cniVersion": "1.0.0",
     "name": "ovs-network",
     "type": "ovs-simple-cni",
     "bridge": "ovs-br0",
@@ -196,7 +304,7 @@ Remove the network configuration and clean up resources:
 ```bash
 cat <<EOF | sudo CNI_COMMAND=DEL CNI_CONTAINERID=test-container-001 CNI_NETNS=/var/run/netns/test-ns CNI_IFNAME=eth0 CNI_PATH=/opt/cni/bin /opt/cni/bin/ovs-simple-cni
 {
-    "cniVersion": "1.1.0",
+    "cniVersion": "1.0.0",
     "name": "ovs-network",
     "type": "ovs-simple-cni",
     "bridge": "ovs-br0",
@@ -257,7 +365,7 @@ sudo sysctl -w net.ipv4.ip_forward=1
 sudo ip netns add container1
 cat <<EOF | sudo CNI_COMMAND=ADD CNI_CONTAINERID=container1 CNI_NETNS=/var/run/netns/container1 CNI_IFNAME=eth0 CNI_PATH=/opt/cni/bin /opt/cni/bin/ovs-simple-cni
 {
-    "cniVersion": "1.1.0",
+    "cniVersion": "1.0.0",
     "name": "ovs-network",
     "type": "ovs-simple-cni",
     "bridge": "ovs-br0",
@@ -273,7 +381,7 @@ EOF
 sudo ip netns add container2
 cat <<EOF | sudo CNI_COMMAND=ADD CNI_CONTAINERID=container2 CNI_NETNS=/var/run/netns/container2 CNI_IFNAME=eth0 CNI_PATH=/opt/cni/bin /opt/cni/bin/ovs-simple-cni
 {
-    "cniVersion": "1.1.0",
+    "cniVersion": "1.0.0",
     "name": "ovs-network",
     "type": "ovs-simple-cni",
     "bridge": "ovs-br0",
@@ -385,7 +493,7 @@ echo '{}' | CNI_COMMAND=VERSION /opt/cni/bin/ovs-simple-cni
 
 Expected output:
 ```json
-{"cniVersion": "1.1.0", "supportedVersions": ["0.4.0", "1.0.0", "1.1.0"]}
+{"cniVersion": "1.0.0", "supportedVersions": ["0.4.0", "1.0.0"]}
 ```
 
 ### Check OVS service status
