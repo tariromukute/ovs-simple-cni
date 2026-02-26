@@ -1,0 +1,17 @@
+version: '3.8'
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+    networks:
+      - ovsnet
+  database:
+    image: redis:alpine
+    networks:
+      - ovsnet
+
+networks:
+  ovsnet:
+    name: ovs-network
+    external: true

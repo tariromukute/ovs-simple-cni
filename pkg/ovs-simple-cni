@@ -1,0 +1,226 @@
+#!/bin/bash
+# /opt/cni/bin/ovs-simple-cni
+
+# Fail immediately if any command exits with a non-zero status
+set -e
+
+# Function to output CNI error format
+cni_error() {
+    local code=$1
+    local msg=$2
+    local details=$3
+    cat <<EOF
+{
+  "cniVersion": "1.0.0",
+  "code": ${code},
+  "msg": "${msg}",
+  "details": "${details}"
+}
+EOF
+    exit 1
+}
+
+container_short_id() {
+    local key=$1
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf %s "$key" | sha256sum | cut -c 1-8
+    else
+        # Fallback: cksum is widely available, though not cryptographic.
+        printf %s "$key" | cksum | awk '{print $1}' | cut -c 1-8
+    fi
+}
+
+# Capture stdin for JSON parsing. The container runtime streams the
+# network configuration to the plugin through stdin.
+STDIN=$(cat /dev/stdin)
+
+# Parse network configuration using jq
+CNI_VERSION=$(echo "$STDIN" | jq -r '.cniVersion')
+NETWORK_NAME=$(echo "$STDIN" | jq -r '.name')
+# Default to 'ovs-br0' if the bridge name is not provided in the config
+OVS_BRIDGE=$(echo "$STDIN" | jq -r '.bridge // "ovs-br0"')
+
+# Validate required environment variables based on CNI_COMMAND
+case "$CNI_COMMAND" in
+    ADD)
+        if [ -z "${CNI_CONTAINERID:-}" ] || [ -z "${CNI_NETNS:-}" ] || [ -z "${CNI_IFNAME:-}" ]; then
+            cni_error 4 "Missing required environment variables" "ADD requires CNI_CONTAINERID, CNI_NETNS, and CNI_IFNAME"
+        fi
+        ;;
+    DEL)
+        if [ -z "${CNI_CONTAINERID:-}" ] || [ -z "${CNI_IFNAME:-}" ]; then
+            cni_error 4 "Missing required environment variables" "DEL requires CNI_CONTAINERID and CNI_IFNAME"
+        fi
+        ;;
+    CHECK)
+        if [ -z "${CNI_CONTAINERID:-}" ] || [ -z "${CNI_NETNS:-}" ] || [ -z "${CNI_IFNAME:-}" ]; then
+            cni_error 4 "Missing required environment variables" "CHECK requires CNI_CONTAINERID, CNI_NETNS, and CNI_IFNAME"
+        fi
+        ;;
+esac
+
+# -------------------------------------------------------------------------
+# ADD Command: Provision the container network interface
+# -------------------------------------------------------------------------
+if [ "$CNI_COMMAND" = "ADD" ]; then
+
+    # 1. Ensure the OVS Bridge exists
+    # The --may-exist flag prevents errors if the bridge is already configured
+    ovs-vsctl --may-exist add-br "$OVS_BRIDGE"
+
+    # 2. Generate unique names for the veth pair
+    # Use a stable short hash of (containerID, ifname) to avoid collisions like
+    # container1/container3 -> "containe".
+    SHORT_ID=$(container_short_id "${CNI_CONTAINERID}:${CNI_IFNAME}")
+    HOST_IFNAME="veth${SHORT_ID}"
+    CONT_IFNAME="$CNI_IFNAME"
+    CONT_TMP_IFNAME="cni${SHORT_ID}"
+
+    # 3. Best-effort cleanup of stale links from previous failed runs
+    # (prevents "RTNETLINK answers: File exists" when retrying).
+    if ip link show "$HOST_IFNAME" >/dev/null 2>&1; then
+        ovs-vsctl --if-exists del-port "$OVS_BRIDGE" "$HOST_IFNAME" || true
+        ip link del "$HOST_IFNAME" || true
+    fi
+    if ip link show "$CONT_TMP_IFNAME" >/dev/null 2>&1; then
+        ip link del "$CONT_TMP_IFNAME" || true
+    fi
+
+    # 4. Create the veth pair in the host namespace.
+    # IMPORTANT: do NOT name the peer "$CONT_IFNAME" here because it would exist
+    # in the host namespace initially (and hosts commonly already have an "eth0").
+    ip link add "$HOST_IFNAME" type veth peer name "$CONT_TMP_IFNAME"
+
+    # 5. Attach the host-side veth to the OVS bridge
+    ovs-vsctl --may-exist add-port "$OVS_BRIDGE" "$HOST_IFNAME"
+
+    # Ensure both the bridge and the host-side interface are up
+    ip link set "$HOST_IFNAME" up
+    ip link set "$OVS_BRIDGE" up
+
+    # 6. Move the container-side veth into the target network namespace
+    # CNI_NETNS contains the path to the namespace (e.g., /proc/12345/ns/net for containerd)
+    ip link set "$CONT_TMP_IFNAME" netns "$CNI_NETNS"
+
+    # Execute commands inside the container's namespace: rename + bring interfaces up
+    # Use nsenter to execute commands in the network namespace
+    nsenter --net="$CNI_NETNS" ip link set "$CONT_TMP_IFNAME" name "$CONT_IFNAME"
+    nsenter --net="$CNI_NETNS" ip link set "$CONT_IFNAME" up
+    nsenter --net="$CNI_NETNS" ip link set lo up
+
+    # 7. Delegate IP Address Management (IPAM) to the host-local plugin
+    # We pipe the exact same stdin payload to the host-local binary.
+    # The env vars (CNI_COMMAND, etc.) are automatically inherited by the subprocess
+    IPAM_RESULT=$(echo "$STDIN" | /opt/cni/bin/host-local)
+
+    # 8. Extract the allocated IP and Gateway from the IPAM JSON result
+    ALLOCATED_IP=$(echo "$IPAM_RESULT" | jq -r '.ips[0].address')
+    GATEWAY=$(echo "$IPAM_RESULT" | jq -r '.ips[0].gateway')
+
+    # 7a. Configure the gateway IP on the bridge if not already assigned
+    # Extract the subnet from the allocated IP to assign to the bridge
+    GATEWAY_CIDR="${GATEWAY}/$(echo "$ALLOCATED_IP" | cut -d'/' -f2)"
+
+    # Check if the bridge already has the gateway IP assigned
+    # We check for the gateway IP (without CIDR) in the output
+    if ! ip addr show "$OVS_BRIDGE" | grep -q "inet ${GATEWAY}/"; then
+        # Assign the gateway IP to the bridge so containers can reach it
+        ip addr add "$GATEWAY_CIDR" dev "$OVS_BRIDGE"
+    fi
+
+    # 9. Apply the allocated IP and Gateway to the container's interface
+    nsenter --net="$CNI_NETNS" ip addr add "$ALLOCATED_IP" dev "$CONT_IFNAME"
+    nsenter --net="$CNI_NETNS" ip route replace default via "$GATEWAY" dev "$CONT_IFNAME"
+
+    # 10. Get MAC addresses for the result
+    CONT_MAC=$(nsenter --net="$CNI_NETNS" ip link show "$CONT_IFNAME" | grep -oP 'link/ether \K[^ ]+')
+    HOST_MAC=$(ip link show "$HOST_IFNAME" | grep -oP 'link/ether \K[^ ]+')
+    OVS_MAC=$(ip link show "$OVS_BRIDGE" | grep -oP 'link/ether \K[^ ]+')
+
+        # 11. Return the expected JSON result to the container runtime
+    # The CNI specification mandates that successful ADD operations return a structured payload
+    # We must construct a proper result with the interfaces array
+    cat <<EOF
+{
+  "cniVersion": "${CNI_VERSION}",
+  "interfaces": [
+    {
+      "name": "${OVS_BRIDGE}",
+      "mac": "${OVS_MAC}"
+    },
+    {
+      "name": "${HOST_IFNAME}",
+      "mac": "${HOST_MAC}"
+    },
+    {
+      "name": "${CONT_IFNAME}",
+      "mac": "${CONT_MAC}",
+      "sandbox": "${CNI_NETNS}"
+    }
+  ],
+  "ips": [
+    {
+      "address": "${ALLOCATED_IP}",
+      "gateway": "${GATEWAY}",
+      "interface": 2
+    }
+  ],
+  "routes": $(echo "$IPAM_RESULT" | jq -c '.routes // [{"dst": "0.0.0.0/0"}]'),
+  "dns": $(echo "$IPAM_RESULT" | jq -c '.dns // {}')
+}
+EOF
+    exit 0
+fi
+
+# -------------------------------------------------------------------------
+# DEL Command: Tear down the container network interface
+# -------------------------------------------------------------------------
+if [ "$CNI_COMMAND" = "DEL" ]; then
+
+  SHORT_ID=$(container_short_id "${CNI_CONTAINERID}:${CNI_IFNAME}")
+    HOST_IFNAME="veth${SHORT_ID}"
+
+    # 1. Release the IP address by calling the IPAM plugin
+    # Because CNI_COMMAND=DEL is set in the environment, host-local knows to release the IP
+    echo "$STDIN" | /opt/cni/bin/host-local || true
+
+    # 2. Remove the port from the OVS bridge
+    # The --if-exists flag prevents the script from crashing if the port was already removed
+    ovs-vsctl --if-exists del-port "$OVS_BRIDGE" "$HOST_IFNAME"
+
+    # 3. Delete the veth interface in the container namespace (if namespace still exists)
+    # CNI_NETNS is optional for DEL operations per the spec
+    # Deleting one end of a veth pair automatically destroys the host end
+    if [ -n "${CNI_NETNS:-}" ] && [ -e "$CNI_NETNS" ]; then
+        nsenter --net="$CNI_NETNS" ip link del "$CNI_IFNAME" 2>/dev/null || true
+    else
+        # If namespace doesn't exist, try to delete from host side
+        ip link del "$HOST_IFNAME" || true
+    fi
+
+    # The CNI specification dictates returning an empty JSON object on successful deletion
+    echo "{}"
+    exit 0
+fi
+
+# -------------------------------------------------------------------------
+# VERSION Command: Report supported CNI versions
+# -------------------------------------------------------------------------
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+    echo '{"cniVersion": "1.0.0", "supportedVersions": ["0.4.0", "1.0.0"]}'
+    exit 0
+fi
+
+# -------------------------------------------------------------------------
+# CHECK Command: Optional health check
+# -------------------------------------------------------------------------
+if [ "$CNI_COMMAND" = "CHECK" ]; then
+    # A fully compliant CHECK command would verify the interface exists and has the correct IP.
+    # For this simple plugin, we simply return 0 (success).
+    exit 0
+fi
+
+# -------------------------------------------------------------------------
+# Unknown Command: Return error
+# -------------------------------------------------------------------------
+cni_error 2 "Unsupported CNI command" "Unknown CNI_COMMAND: ${CNI_COMMAND}. Supported commands are ADD, DEL, CHECK, and VERSION"

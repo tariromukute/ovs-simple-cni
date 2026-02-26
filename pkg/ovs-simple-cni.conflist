@@ -1,0 +1,17 @@
+{
+  "cniVersion": "1.0.0",
+  "name": "ovs-network",
+  "plugins": [
+    {
+      "type": "ovs-simple-cni",
+      "bridge": "ovs-br0",
+      "ipam": {
+        "type": "host-local",
+        "subnet": "10.50.0.0/16",
+        "routes": [
+          { "dst": "0.0.0.0/0" }
+        ]
+      }
+    }
+  ]
+}
