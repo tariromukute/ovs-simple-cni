@@ -97,6 +97,11 @@ NETWORK_NAME=$(echo "$STDIN" | jq -r '.name')
 # Default to 'ovs-br0' if the bridge name is not provided in the config
 OVS_BRIDGE=$(echo "$STDIN" | jq -r '.bridge // "ovs-br0"')
 
+# Log the entire STDIN for debugging purposes
+log_debug "Received: CNI config: $STDIN"
+# Log the CNI COMMAND and relevant environment variables
+log_debug "Received: CNI_COMMAND=${CNI_COMMAND} CNI_CONTAINERID=${CNI_CONTAINERID:-} CNI_NETNS=${CNI_NETNS:-} CNI_IFNAME=${CNI_IFNAME:-} CNI_ARGS=${CNI_ARGS:-}"
+
 # Validate required environment variables based on CNI_COMMAND
 case "$CNI_COMMAND" in
     ADD)
@@ -121,32 +126,81 @@ esac
 # -------------------------------------------------------------------------
 if [ "$CNI_COMMAND" = "ADD" ]; then
 
+    # ---- Early IP validation (BEFORE creating any interfaces) ----
+    # nerdctl has a bug: it passes ALL static IPs from ALL networks to EVERY
+    # CNI plugin via CNI_ARGS.  If the requested IP does not belong to our
+    # subnet we must bail out immediately — without touching any interfaces —
+    # so that runc never sees a device that later gets deleted.
+
+    STATIC_IP=""
+    if [ -n "${CNI_ARGS:-}" ]; then
+        STATIC_IP=$(echo "$CNI_ARGS" | grep -oP 'IP=\K[0-9.]+' || echo "")
+    fi
+
+    if [ -n "$STATIC_IP" ]; then
+        SUBNET=$(echo "$STDIN" | jq -r '.ipam.subnet // empty')
+
+        if [ -n "$SUBNET" ]; then
+            IP_BELONGS="unknown"
+            if command -v python3 >/dev/null 2>&1; then
+                IP_BELONGS=$(python3 -c "
+import ipaddress, sys
+try:
+    result = ipaddress.ip_address('$STATIC_IP') in ipaddress.ip_network('$SUBNET')
+    print('yes' if result else 'no')
+except Exception:
+    print('unknown')
+")
+            else
+                # Bash fallback: compare first two octets for /16, first three for /24
+                NETWORK_ADDR=${SUBNET%/*}
+                PREFIX_LEN=${SUBNET#*/}
+                if [ "$PREFIX_LEN" -le 16 ] 2>/dev/null; then
+                    NET_PFX=$(echo "$NETWORK_ADDR" | cut -d. -f1-2)
+                    IP_PFX=$(echo "$STATIC_IP" | cut -d. -f1-2)
+                elif [ "$PREFIX_LEN" -le 24 ] 2>/dev/null; then
+                    NET_PFX=$(echo "$NETWORK_ADDR" | cut -d. -f1-3)
+                    IP_PFX=$(echo "$STATIC_IP" | cut -d. -f1-3)
+                else
+                    NET_PFX="$NETWORK_ADDR"
+                    IP_PFX="$STATIC_IP"
+                fi
+                [ "$NET_PFX" = "$IP_PFX" ] && IP_BELONGS="yes" || IP_BELONGS="no"
+            fi
+
+            if [ "$IP_BELONGS" = "no" ]; then
+                log_debug "ADD: Requested IP $STATIC_IP is NOT in subnet $SUBNET. Skipping — no interfaces created."
+                # Return success with empty result; nothing was created so nothing to clean up.
+                cat <<EOF
+{
+  "cniVersion": "${CNI_VERSION}",
+  "interfaces": [],
+  "ips": [],
+  "routes": [],
+  "dns": {}
+}
+EOF
+                exit 0
+            fi
+        fi
+    fi
+
+    # ---- Proceed with normal interface setup ----
+
     # 1. Ensure the OVS Bridge exists
-    # The --may-exist flag prevents errors if the bridge is already configured
     ovs-vsctl --may-exist add-br "$OVS_BRIDGE"
 
     # 2. Generate unique names for the veth pair
-    # Use a stable short hash of (containerID, ifname) to avoid collisions like
-    # container1/container3 -> "containe".
     SHORT_ID=$(container_short_id "${CNI_CONTAINERID}:${CNI_IFNAME}")
     HOST_IFNAME="veth${SHORT_ID}"
 
-    # Get the actual container interface name (may be overridden via CNI_ARGS IF=/IFNAME=)
     CONT_IFNAME=$(get_container_ifname)
     CONT_TMP_IFNAME="cni${SHORT_ID}"
-
-    # NOTE: Dirty hack. Since interface_name propagation is not supported by nerdctl, if CNI_IFNAME is "eth0" (the default)
-    # we replace "eth" with "ovs". This resolves the name issue in our deployment.
-    # So if CONT_IFNAME is ethX, we change it to ovsX. This is only needed for nerdctl which doesn't support CNI_ARGS overrides.
-    if [[ "$CONT_IFNAME" == eth* ]]; then
-        CONT_IFNAME="ovs${CONT_IFNAME:3}"
-    fi
 
     log_debug "ADD env: CNI_CONTAINERID=${CNI_CONTAINERID} CNI_NETNS=${CNI_NETNS} CNI_IFNAME=${CNI_IFNAME} CNI_ARGS=${CNI_ARGS:-}"
     log_debug "ADD selected: CONT_IFNAME=${CONT_IFNAME} HOST_IFNAME=${HOST_IFNAME} CONT_TMP_IFNAME=${CONT_TMP_IFNAME}"
 
     # 3. Best-effort cleanup of stale links from previous failed runs
-    # (prevents "RTNETLINK answers: File exists" when retrying).
     if ip link show "$HOST_IFNAME" >/dev/null 2>&1; then
         ovs-vsctl --if-exists del-port "$OVS_BRIDGE" "$HOST_IFNAME" || true
         ip link del "$HOST_IFNAME" || true
@@ -155,46 +209,32 @@ if [ "$CNI_COMMAND" = "ADD" ]; then
         ip link del "$CONT_TMP_IFNAME" || true
     fi
 
-    # 4. Create the veth pair in the host namespace.
-    # IMPORTANT: do NOT name the peer "$CONT_IFNAME" here because it would exist
-    # in the host namespace initially (and hosts commonly already have an "eth0").
+    # 4. Create the veth pair
     ip link add "$HOST_IFNAME" type veth peer name "$CONT_TMP_IFNAME"
 
-    # 5. Attach the host-side veth to the OVS bridge
+    # 5. Attach host-side veth to OVS bridge
     ovs-vsctl --may-exist add-port "$OVS_BRIDGE" "$HOST_IFNAME"
-
-    # Ensure both the bridge and the host-side interface are up
     ip link set "$HOST_IFNAME" up
     ip link set "$OVS_BRIDGE" up
 
-    # 6. Move the container-side veth into the target network namespace
-    # CNI_NETNS contains the path to the namespace (e.g., /proc/12345/ns/net for containerd)
+    # 6. Move container-side veth into the target network namespace
     ip link set "$CONT_TMP_IFNAME" netns "$CNI_NETNS"
-
-    # Execute commands inside the container's namespace: rename + bring interfaces up
-    # Use nsenter to execute commands in the network namespace
     nsenter --net="$CNI_NETNS" ip link set "$CONT_TMP_IFNAME" name "$CONT_IFNAME"
     nsenter --net="$CNI_NETNS" ip link set "$CONT_IFNAME" up
     nsenter --net="$CNI_NETNS" ip link set lo up
 
-    # 7. IP Address Management: Check for static IP in CNI_ARGS, otherwise delegate to IPAM
-    # CNI_ARGS format: "IgnoreUnknown=1;K8S_POD_NAMESPACE=default;IP=10.50.0.100"
-    STATIC_IP=""
-    if [ -n "${CNI_ARGS:-}" ]; then
-        # Extract IP=x.x.x.x from CNI_ARGS
-        STATIC_IP=$(echo "$CNI_ARGS" | grep -oP 'IP=\K[0-9.]+' || echo "")
-    fi
-
+    # 7. IP Address Management
     if [ -n "$STATIC_IP" ]; then
-        # Static IP assignment requested
-        # Extract subnet and gateway from the network config
         SUBNET=$(echo "$STDIN" | jq -r '.ipam.subnet // empty')
         GATEWAY=$(echo "$STDIN" | jq -r '.ipam.gateway // empty')
 
         if [ -z "$SUBNET" ]; then
             cni_error 7 "Static IP requires subnet in ipam config" "Cannot assign static IP $STATIC_IP without subnet configuration"
         fi
+    fi
 
+    if [ -n "$STATIC_IP" ]; then
+        # Re-verify logic after potential validation failure
         # Extract subnet prefix length
         PREFIX=$(echo "$SUBNET" | cut -d'/' -f2)
 
@@ -210,8 +250,35 @@ if [ "$CNI_COMMAND" = "ADD" ]; then
     else
         # Dynamic IP allocation via IPAM plugin
         # We pipe the exact same stdin payload to the host-local binary.
-        # The env vars (CNI_COMMAND, etc.) are automatically inherited by the subprocess
+        # But if we rejected STATIC_IP, we must ensure host-local doesn't see "IP=..." in CNI_ARGS
+        # because host-local might try to use it and fail.
+
+        # We temporarily unset CNI_ARGS or filter it?
+        # host-local respects IP in CNI_ARGS. If we determined it's invalid for this subnet,
+        # we should strip it.
+
+        OLD_CNI_ARGS="$CNI_ARGS"
+        # Use regex to remove IP=...
+        # Assumes IP=x.x.x.x is separated by semicolons or spaces or start/end of string.
+        # Simple bash replacement might be tricky. Let's just unset it if we filtered it out.
+
+        # If STATIC_IP was found but cleared, it means we must scrub it.
+        # We can just unset CNI_ARGS completely for host-local call, but that might lose other args (like POD_NAME).
+        # But for nerdctl simple usage, losing other args is better than failure.
+
+        if [ -n "$CNI_ARGS" ] && [[ "$CNI_ARGS" == *"IP="* ]]; then
+             # Re-construct CNI_ARGS without IP
+             # This is complex in bash.
+             # Easier: Just verify if host-local fails with invalid IP requests.
+             # host-local will error if requested IP is out of range.
+             # So we MUST filter it.
+
+             # Using sed to remove IP=...
+             export CNI_ARGS=$(echo "$CNI_ARGS" | sed -r 's/(^|;)IP=[0-9.]+(;|$)/\2/g')
+        fi
+
         IPAM_RESULT=$(echo "$STDIN" | /opt/cni/bin/host-local)
+        export CNI_ARGS="$OLD_CNI_ARGS" # Restore just in case
 
         # Extract the allocated IP and Gateway from the IPAM JSON result
         ALLOCATED_IP=$(echo "$IPAM_RESULT" | jq -r '.ips[0].address')
@@ -230,8 +297,30 @@ if [ "$CNI_COMMAND" = "ADD" ]; then
     fi
 
     # 9. Apply the allocated IP and Gateway to the container's interface
+    log_debug "ADD: Assigning IP $ALLOCATED_IP to $CONT_IFNAME in $CNI_NETNS"
     nsenter --net="$CNI_NETNS" ip addr add "$ALLOCATED_IP" dev "$CONT_IFNAME"
-    nsenter --net="$CNI_NETNS" ip route replace default via "$GATEWAY" dev "$CONT_IFNAME"
+
+    if [ -n "$GATEWAY" ]; then
+         # Check if we are trying to add a default gateway when one main generic gateway is already present?
+         # Or if the IP is from a different subnet than expected?
+         # If the IP is 192.168.x.x, we should probably NOT be setting the default gateway for ovs (10.50.0.1)
+         # unless we are sure. But here we trust the input.
+
+         # Note: If this is a secondary interface, adding a default route might conflict or fail if another default
+         # route with lower metric exists. But 'ip route replace' should override.
+
+         log_debug "ADD: Setting default gateway $GATEWAY via $CONT_IFNAME"
+         nsenter --net="$CNI_NETNS" ip route replace default via "$GATEWAY" dev "$CONT_IFNAME" || {
+             log_debug "ADD: Failed to set default gateway. IP route output:"
+             nsenter --net="$CNI_NETNS" ip route 2>&1 | while read -r line; do log_debug "ROUTE: $line"; done
+             # If we fail to set route, it might be because the network is unreachable.
+             # This happens if $ALLOCATED_IP is NOT in the same subnet as $GATEWAY.
+             # Let's check.
+             cni_error 8 "Gateway setup failed" "Failed to add default route via $GATEWAY"
+         }
+    else
+         log_debug "ADD: No gateway defined, skipping default route"
+    fi
 
     # 10. Get MAC addresses for the result
     CONT_MAC=$(nsenter --net="$CNI_NETNS" ip link show "$CONT_IFNAME" | grep -oP 'link/ether \K[^ ]+')
@@ -241,7 +330,8 @@ if [ "$CNI_COMMAND" = "ADD" ]; then
     # 11. Construct the result JSON with routes and DNS
     # If we used static IP, provide default route; otherwise use IPAM result
     if [ -n "$STATIC_IP" ]; then
-        ROUTES='[{"dst": "0.0.0.0/0"}]'
+        # The gateway for the route must match the gateway in the ips list
+        ROUTES="[{\"dst\": \"0.0.0.0/0\", \"gw\": \"${GATEWAY}\"}]"
         DNS='{}'
     else
         ROUTES=$(echo "$IPAM_RESULT" | jq -c '.routes // [{"dst": "0.0.0.0/0"}]')
@@ -288,11 +378,34 @@ fi
 # -------------------------------------------------------------------------
 if [ "$CNI_COMMAND" = "DEL" ]; then
 
-  SHORT_ID=$(container_short_id "${CNI_CONTAINERID}:${CNI_IFNAME}")
+    # 0. Check for prevResult to recover context if needed
+    # Some runtimes (like nerdctl/containerd) pass the result of the ADD command
+    # in the "prevResult" field of the config during DEL. This helps us ensure
+    # we are deleting the exact same interface configurations.
+    PREV_RESULT=$(echo "$STDIN" | jq -r '.prevResult // empty')
+
+    SHORT_ID=$(container_short_id "${CNI_CONTAINERID}:${CNI_IFNAME}")
     HOST_IFNAME="veth${SHORT_ID}"
+
+    # If prevResult exists, we can try to extract the host interface name from it
+    # to be more robust, although our deterministic naming scheme should suffice.
+    if [ -n "$PREV_RESULT" ]; then
+        # Try to find the host-side veth name in the interfaces list
+        # We look for the interface that is NOT the container interface (has no sandbox)
+        # and NOT the bridge.
+        # This is a heuristic.
+        PREV_HOST_IFNAME=$(echo "$PREV_RESULT" | jq -r '.interfaces[] | select(.name | startswith("veth")) | .name' | head -n1)
+        if [ -n "$PREV_HOST_IFNAME" ] && [ "$PREV_HOST_IFNAME" != "null" ]; then
+             log_debug "DEL: Found host interface in prevResult: $PREV_HOST_IFNAME"
+             HOST_IFNAME="$PREV_HOST_IFNAME"
+        fi
+    fi
 
     # Get the actual container interface name (may be overridden via CNI_ARGS IF=/IFNAME=)
     CONT_IFNAME=$(get_container_ifname)
+
+    log_debug "DEL env: CNI_CONTAINERID=${CNI_CONTAINERID} CNI_NETNS=${CNI_NETNS:-} CNI_IFNAME=${CNI_IFNAME} CNI_ARGS=${CNI_ARGS:-}"
+    log_debug "DEL selected: CONT_IFNAME=${CONT_IFNAME} HOST_IFNAME=${HOST_IFNAME}"
 
     log_debug "DEL env: CNI_CONTAINERID=${CNI_CONTAINERID} CNI_NETNS=${CNI_NETNS:-} CNI_IFNAME=${CNI_IFNAME} CNI_ARGS=${CNI_ARGS:-}"
     log_debug "DEL selected: CONT_IFNAME=${CONT_IFNAME} HOST_IFNAME=${HOST_IFNAME}"
