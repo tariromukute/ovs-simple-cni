@@ -98,6 +98,40 @@ CNI_ARGS="IP=10.50.0.100" sudo CNI_COMMAND=ADD ...
 
 See [docker-compose-static-ip.yml](examples/docker-compose-static-ip.yml) for compose examples.
 
+## Debug Logging
+
+The plugin supports optional debug logging to a file. To enable it, set `logFile` in the installed CNI config (`/etc/cni/net.d/10-ovs-simple.conflist`) under the `ovs-simple-cni` plugin object.
+
+If you want to manage it from this repo, edit `pkg/ovs-simple-cni.conflist`, then reinstall:
+
+```bash
+sudo make install
+```
+
+Example (inside the `ovs-simple-cni` plugin object):
+
+```json
+{
+  "type": "ovs-simple-cni",
+  "bridge": "ovs-br0",
+  "logFile": "/tmp/ovs-simple-cni.log",
+  "ipam": {
+    "type": "host-local",
+    "subnet": "10.50.0.0/16",
+    "gateway": "10.50.0.1"
+  }
+}
+```
+
+Then clear and follow the log:
+
+```bash
+sudo rm -f /tmp/ovs-simple-cni.log
+sudo tail -f /tmp/ovs-simple-cni.log
+```
+
+In another terminal, run `nerdctl run ...` or `nerdctl compose up ...` to trigger CNI `ADD`/`DEL`.
+
 ## Network Configuration
 
 Default configuration (`/etc/cni/net.d/10-ovs-simple.conflist`):

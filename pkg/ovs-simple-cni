@@ -407,9 +407,6 @@ if [ "$CNI_COMMAND" = "DEL" ]; then
     log_debug "DEL env: CNI_CONTAINERID=${CNI_CONTAINERID} CNI_NETNS=${CNI_NETNS:-} CNI_IFNAME=${CNI_IFNAME} CNI_ARGS=${CNI_ARGS:-}"
     log_debug "DEL selected: CONT_IFNAME=${CONT_IFNAME} HOST_IFNAME=${HOST_IFNAME}"
 
-    log_debug "DEL env: CNI_CONTAINERID=${CNI_CONTAINERID} CNI_NETNS=${CNI_NETNS:-} CNI_IFNAME=${CNI_IFNAME} CNI_ARGS=${CNI_ARGS:-}"
-    log_debug "DEL selected: CONT_IFNAME=${CONT_IFNAME} HOST_IFNAME=${HOST_IFNAME}"
-
     # 1. Release the IP address by calling the IPAM plugin (only if not using static IP)
     # Check if CNI_ARGS contains a static IP
     STATIC_IP=""
@@ -433,7 +430,7 @@ if [ "$CNI_COMMAND" = "DEL" ]; then
         nsenter --net="$CNI_NETNS" ip link del "$CONT_IFNAME" 2>/dev/null || true
     else
         # If namespace doesn't exist, try to delete from host side
-        ip link del "$HOST_IFNAME" || true
+        ip link del "$HOST_IFNAME" 2>/dev/null || true
     fi
 
     # The CNI specification dictates returning an empty JSON object on successful deletion
