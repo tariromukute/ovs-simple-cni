@@ -214,6 +214,18 @@ EOF
 
     # 5. Attach host-side veth to OVS bridge
     ovs-vsctl --may-exist add-port "$OVS_BRIDGE" "$HOST_IFNAME"
+
+    # Tag the port with identifying external-ids so consumers (e.g. an OVSDB
+    # controller) can resolve container -> ofport directly instead of matching
+    # /sys/class/net/*/iflink against host veth names. CONT_IFNAME is the
+    # container-side interface name (honors nerdctl's per-network
+    # `interface_name:` override when set), so it's the stable, human-meaningful
+    # key across CNI_CONTAINERID churn on container restarts.
+    ovs-vsctl set Interface "$HOST_IFNAME" \
+        external-ids:container-id="${CNI_CONTAINERID}" \
+        external-ids:cni-ifname="${CONT_IFNAME}" \
+        external-ids:cni-netns="${CNI_NETNS}"
+
     ip link set "$HOST_IFNAME" up
     ip link set "$OVS_BRIDGE" up
 
